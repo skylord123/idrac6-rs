@@ -15,6 +15,12 @@ use crate::web::{LoginRefused, WebClient};
 /// How often status and previews are refreshed while live status is on.
 pub const STATUS_EVERY: Duration = Duration::from_secs(30);
 pub const PREVIEW_EVERY: Duration = Duration::from_secs(60);
+/// Preview refresh from an open console's picture, which costs the iDRAC
+/// nothing.
+const LIVE_PREVIEW_EVERY: Duration = Duration::from_secs(5);
+/// Width of a preview made from the console picture, about the size of
+/// the iDRAC's own.
+const LIVE_PREVIEW_WIDTH: u32 = 400;
 /// Log out after this long without requests when live status is off.
 const IDLE_LOGOUT: Duration = Duration::from_secs(120);
 /// Wait this long after the iDRAC said it has too many sessions.
@@ -195,6 +201,18 @@ impl Worker {
             }
         }
         if self.previews && (force || now >= self.next_preview) {
+            // A preview capture makes the iDRAC resend the whole screen to
+            // an open console, which then lags for seconds. Use the
+            // console's own picture instead.
+            if let Some(img) = crate::kvm::session::live_screen(&self.client.host).and_then(|s| live_preview(&s)) {
+                self.next_preview = now + LIVE_PREVIEW_EVERY;
+                self.update(|s| {
+                    s.preview = Some(img);
+                    s.preview_seq += 1;
+                    s.preview_at = Some(Instant::now());
+                });
+                return;
+            }
             self.next_preview = now + PREVIEW_EVERY;
             self.update(|s| s.busy = true);
             match health::fetch_preview(&self.client) {
@@ -257,5 +275,48 @@ impl Worker {
         });
         // Show the new power state soon.
         self.next_status = Instant::now() + Duration::from_secs(5);
+    }
+}
+
+/// A preview picture from a console's screen, scaled down.
+fn live_preview(s: &crate::kvm::session::Shared) -> Option<image::RgbImage> {
+    // Copy the screen out first: the video thread needs the lock.
+    let (width, height, pixels) = {
+        let fb = s.fb.lock().unwrap();
+        (fb.width, fb.height, fb.pixels.clone())
+    };
+    let (w, h) = (u32::try_from(width).ok()?, u32::try_from(height).ok()?);
+    if w == 0 || h == 0 || pixels.len() < width * height {
+        return None;
+    }
+    let full = image::RgbImage::from_fn(w, h, |x, y| {
+        let p = pixels[y as usize * width + x as usize];
+        image::Rgb([(p >> 16) as u8, (p >> 8) as u8, p as u8])
+    });
+    let pw = w.min(LIVE_PREVIEW_WIDTH);
+    let ph = (u64::from(h) * u64::from(pw) / u64::from(w)).max(1) as u32;
+    Some(image::imageops::thumbnail(&full, pw, ph))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn live_preview_scales_the_console_picture() {
+        let shared = crate::kvm::session::Shared {
+            fb: Mutex::new(crate::video::Framebuffer { width: 1280, height: 1024, pixels: vec![0x00336699; 1280 * 1024] }),
+            frame_seq: Default::default(),
+            bytes_in: Default::default(),
+            frames: Default::default(),
+            server_id: Mutex::new(None),
+            recorder: Default::default(),
+        };
+        let img = live_preview(&shared).unwrap();
+        assert_eq!(img.dimensions(), (400, 320));
+        assert_eq!(img.get_pixel(200, 160).0, [0x33, 0x66, 0x99]);
+
+        *shared.fb.lock().unwrap() = crate::video::Framebuffer::default();
+        assert!(live_preview(&shared).is_none());
     }
 }
