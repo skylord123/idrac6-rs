@@ -5,7 +5,7 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -83,6 +83,21 @@ pub struct Shared {
 
 pub type Recorder = Arc<Mutex<Option<crate::video::playback::Writer>>>;
 
+/// The consoles open in this process, by iDRAC host. The manager uses it
+/// to show the live picture instead of asking the iDRAC for a preview,
+/// which makes the iDRAC resend the whole screen to the console slowly.
+static OPEN: Mutex<Vec<(String, Weak<Shared>, Arc<AtomicBool>)>> = Mutex::new(Vec::new());
+
+/// The screen of a connected console to `host`, once it has shown a
+/// picture.
+pub fn live_screen(host: &str) -> Option<Arc<Shared>> {
+    let open = OPEN.lock().unwrap();
+    open.iter()
+        .filter(|(h, _, stop)| h.eq_ignore_ascii_case(host) && !stop.load(Ordering::SeqCst))
+        .filter_map(|(_, s, _)| s.upgrade())
+        .find(|s| s.frames.load(Ordering::Relaxed) > 0)
+}
+
 type Notify = Arc<dyn Fn() + Send + Sync>;
 
 pub struct KvmSession {
@@ -114,6 +129,11 @@ impl KvmSession {
             recorder,
         });
         let stop = Arc::new(AtomicBool::new(false));
+        {
+            let mut open = OPEN.lock().unwrap();
+            open.retain(|(_, s, _)| s.strong_count() > 0);
+            open.push((params.host.clone(), Arc::downgrade(&shared), stop.clone()));
+        }
         let ctx = Ctx {
             params,
             events: ev_tx,
@@ -205,6 +225,8 @@ impl KvmSession {
 impl Drop for KvmSession {
     fn drop(&mut self) {
         self.close();
+        let me = Arc::downgrade(&self.shared);
+        OPEN.lock().unwrap().retain(|(_, s, _)| !s.ptr_eq(&me) && s.strong_count() > 0);
     }
 }
 
